@@ -1,0 +1,31 @@
+# Build outputs
+[Bb]in/
+[Oo]bj/
+publish/
+
+# User-specific
+*.user
+*.rsuser
+*.suo
+*.userprefs
+
+# IDE caches
+.vs/
+.vscode/
+
+# Test and coverage
+TestResults/
+*.coverage
+*.coveragexml
+
+# Logs
+*.log
+
+# NuGet
+packages/
+*.nupkg
+*.snupkg
+
+# OS files
+Thumbs.db
+.DS_Store
