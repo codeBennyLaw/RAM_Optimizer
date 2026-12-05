@@ -113,8 +113,8 @@ Module Program
         End Using
 
         Dim foregroundId = GetForegroundProcessId()
-        Const minimumWorkingSetBytes As Long = 256L * 1024 * 1024
-        Const maximumCpuPercent As Double = 2.0
+        Const minimumWorkingSetBytes As Long = 128L * 1024 * 1024
+        Const maximumCpuPercent As Double = 5.0
         Dim timer = Stopwatch.StartNew()
 
         For Each proc In Process.GetProcesses()
@@ -169,8 +169,8 @@ Module Program
         Next
 
         candidates.Sort(Function(left, right) right.WorkingSet.CompareTo(left.WorkingSet))
-        If candidates.Count > 20 Then
-            candidates.RemoveRange(20, candidates.Count - 20)
+        If candidates.Count > 50 Then
+            candidates.RemoveRange(50, candidates.Count - 50)
         End If
 
         Return (candidates, busySkipped)
@@ -202,7 +202,7 @@ Module Program
 
         For Each candidate In candidates
             Try
-            Using proc = Process.GetProcessById(candidate.Id)
+                Using proc = Process.GetProcessById(candidate.Id)
                     If proc.Id = currentId OrElse proc.SessionId <> currentSessionId OrElse proc.Id = GetForegroundProcessId() OrElse Not String.Equals(proc.ProcessName, candidate.Name, StringComparison.OrdinalIgnoreCase) Then
                         skipped += 1
                         Continue For
