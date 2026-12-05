@@ -48,9 +48,9 @@ Module Program
             Console.WriteLine($"  可用物理内存：{FormatBytes(before.Available)}")
             Console.WriteLine()
 
-            Console.WriteLine("正在清理系统缓存...")
+            Console.WriteLine("正在尝试回收进程工作集...")
             Console.WriteLine()
-            OptimizeMemory()
+            Dim cleanup = OptimizeMemory()
 
             System.Threading.Thread.Sleep(1000)
             Dim after = GetMemoryInfo()
@@ -62,8 +62,9 @@ Module Program
             Console.WriteLine()
 
             Console.WriteLine("===== 优化结果 =====")
-            Console.WriteLine($"  释放内存：{FormatBytes(freed)}")
-            Console.WriteLine($"  占总内存比例：{If(before.Total > 0, (freed / before.Total) * 100, 0):F2}%")
+            Console.WriteLine($"  可用内存变化：{FormatBytes(freed)}")
+            Console.WriteLine($"  可用内存变化占比：{If(before.Total > 0, (freed / before.Total) * 100, 0):F2}%")
+            Console.WriteLine($"  清理调用：成功 {cleanup.Succeeded}，失败 {cleanup.Failed}，尝试 {cleanup.Attempted}")
             Console.WriteLine()
 
         Catch ex As Exception
@@ -81,10 +82,16 @@ Module Program
         End Using
     End Function
 
-    Private Sub OptimizeMemory()
+    Private Function OptimizeMemory() As (Attempted As Integer, Succeeded As Integer, Failed As Integer)
+        Dim attempted = 0
+        Dim succeeded = 0
+        Dim failed = 0
         Dim hProcess = GetCurrentProcess()
-        If Not SetProcessWorkingSetSize(hProcess, New IntPtr(-1), New IntPtr(-1)) Then
-            Throw New Win32Exception(Marshal.GetLastWin32Error())
+        attempted += 1
+        If SetProcessWorkingSetSize(hProcess, New IntPtr(-1), New IntPtr(-1)) Then
+            succeeded += 1
+        Else
+            failed += 1
         End If
 
         For Each proc In Process.GetProcesses()
@@ -93,14 +100,21 @@ Module Program
                     Continue For
                 End If
 
-                SetProcessWorkingSetSize(proc.Handle, New IntPtr(-1), New IntPtr(-1))
+                attempted += 1
+                If SetProcessWorkingSetSize(proc.Handle, New IntPtr(-1), New IntPtr(-1)) Then
+                    succeeded += 1
+                Else
+                    failed += 1
+                End If
             Catch
-                Continue For
+                failed += 1
             Finally
                 proc.Dispose()
             End Try
         Next
-    End Sub
+
+        Return (attempted, succeeded, failed)
+    End Function
 
     Private Function GetMemoryInfo() As (Total As Long, Available As Long)
         Dim memInfo As New MEMORYSTATUSEX() With {.dwLength = CUInt(Marshal.SizeOf(GetType(MEMORYSTATUSEX)))}
