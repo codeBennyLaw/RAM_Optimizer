@@ -13,6 +13,14 @@ Module Program
     Private Function GlobalMemoryStatusEx(<[In](), Out()> ByRef lpBuffer As MEMORYSTATUSEX) As Boolean
     End Function
 
+    <DllImport("user32.dll")>
+    Private Function GetForegroundWindow() As IntPtr
+    End Function
+
+    <DllImport("user32.dll")>
+    Private Function GetWindowThreadProcessId(ByVal hWnd As IntPtr, ByRef lpdwProcessId As UInteger) As UInteger
+    End Function
+
     <StructLayout(LayoutKind.Sequential)>
     Private Structure MEMORYSTATUSEX
         Public dwLength As UInteger
@@ -30,6 +38,13 @@ Module Program
         Public Id As Integer
         Public Name As String
         Public WorkingSet As Long
+    End Structure
+
+    Private Structure ProcessSample
+        Public Instance As Process
+        Public Name As String
+        Public WorkingSet As Long
+        Public InitialProcessorTime As TimeSpan
     End Structure
 
     Sub Main()
@@ -50,17 +65,11 @@ Module Program
             Console.WriteLine($"  可用物理内存：{FormatBytes(before.Available)}")
             Console.WriteLine()
 
-            Dim candidates = GetCandidates()
-            Dim selectedIds = SelectCandidates(candidates)
-            Dim cleanup As (Attempted As Integer, Succeeded As Integer, Failed As Integer) = (0, 0, 0)
-
-            If selectedIds.Count > 0 Then
-                Console.WriteLine()
-                Console.WriteLine("正在尝试回收所选进程的工作集...")
-                cleanup = OptimizeMemory(selectedIds)
-            Else
-                Console.WriteLine("未选择进程，已取消清理。")
-            End If
+            Console.WriteLine("自动策略：跳过前台和 CPU 活跃进程，不结束进程，也不修改进程优先级。")
+            Console.WriteLine("正在自动识别低活动后台进程...")
+            Dim snapshot = GetCandidates()
+            Console.WriteLine($"自动筛选出 {snapshot.Candidates.Count} 个候选进程，跳过 {snapshot.BusySkipped} 个 CPU 活跃进程。")
+            Dim cleanup = OptimizeMemory(snapshot.Candidates)
 
             System.Threading.Thread.Sleep(1000)
             Dim after = GetMemoryInfo()
@@ -74,7 +83,7 @@ Module Program
             Console.WriteLine("===== 优化结果 =====")
             Console.WriteLine($"  可用内存变化：{FormatBytes(freed)}")
             Console.WriteLine($"  可用内存变化占比：{If(before.Total > 0, (freed / before.Total) * 100, 0):F2}%")
-            Console.WriteLine($"  清理调用：成功 {cleanup.Succeeded}，失败 {cleanup.Failed}，尝试 {cleanup.Attempted}")
+            Console.WriteLine($"  清理调用：成功 {cleanup.Succeeded}，失败 {cleanup.Failed}，尝试 {cleanup.Attempted}，因进程状态变化跳过 {cleanup.Skipped}")
             Console.WriteLine()
 
         Catch ex As Exception
@@ -92,29 +101,70 @@ Module Program
         End Using
     End Function
 
-    Private Function GetCandidates() As List(Of ProcessCandidate)
+    Private Function GetCandidates() As (Candidates As List(Of ProcessCandidate), BusySkipped As Integer)
         Dim candidates As New List(Of ProcessCandidate)()
-        Dim currentId = Process.GetCurrentProcess().Id
-        Dim currentSessionId = Process.GetCurrentProcess().SessionId
+        Dim samples As New List(Of ProcessSample)()
+        Dim currentId As Integer
+        Dim currentSessionId As Integer
+
+        Using current = Process.GetCurrentProcess()
+            currentId = current.Id
+            currentSessionId = current.SessionId
+        End Using
+
+        Dim foregroundId = GetForegroundProcessId()
+        Const minimumWorkingSetBytes As Long = 256L * 1024 * 1024
+        Const maximumCpuPercent As Double = 2.0
+        Dim timer = Stopwatch.StartNew()
 
         For Each proc In Process.GetProcesses()
+            Dim keepProcess = False
             Try
-                If proc.Id = 0 OrElse proc.Id = 4 OrElse proc.Id = currentId OrElse proc.SessionId <> currentSessionId Then
+                If proc.Id = 0 OrElse proc.Id = 4 OrElse proc.Id = currentId OrElse proc.Id = foregroundId OrElse proc.SessionId <> currentSessionId Then
                     Continue For
                 End If
 
                 Dim workingSet = proc.WorkingSet64
-                If workingSet > 0 Then
-                    candidates.Add(New ProcessCandidate With {
-                        .Id = proc.Id,
+                If workingSet >= minimumWorkingSetBytes Then
+                    samples.Add(New ProcessSample With {
+                        .Instance = proc,
                         .Name = proc.ProcessName,
-                        .WorkingSet = workingSet
+                        .WorkingSet = workingSet,
+                        .InitialProcessorTime = proc.TotalProcessorTime
                     })
+                    keepProcess = True
                 End If
             Catch
                 Continue For
             Finally
-                proc.Dispose()
+                If Not keepProcess Then
+                    proc.Dispose()
+                End If
+            End Try
+        Next
+
+        System.Threading.Thread.Sleep(500)
+        timer.Stop()
+        Dim busySkipped = 0
+
+        For Each sample In samples
+            Try
+                Dim cpuTime = sample.Instance.TotalProcessorTime - sample.InitialProcessorTime
+                Dim cpuPercent = Math.Max(0, cpuTime.TotalMilliseconds) / timer.Elapsed.TotalMilliseconds / Environment.ProcessorCount * 100
+
+                If cpuPercent <= maximumCpuPercent Then
+                    candidates.Add(New ProcessCandidate With {
+                        .Id = sample.Instance.Id,
+                        .Name = sample.Name,
+                        .WorkingSet = sample.WorkingSet
+                    })
+                Else
+                    busySkipped += 1
+                End If
+            Catch
+                Continue For
+            Finally
+                sample.Instance.Dispose()
             End Try
         Next
 
@@ -123,57 +173,42 @@ Module Program
             candidates.RemoveRange(20, candidates.Count - 20)
         End If
 
-        Return candidates
+        Return (candidates, busySkipped)
     End Function
 
-    Private Function SelectCandidates(candidates As List(Of ProcessCandidate)) As List(Of Integer)
-        Dim selectedIds As New List(Of Integer)()
-        If candidates.Count = 0 Then
-            Console.WriteLine("当前会话没有可列出的进程。")
-            Return selectedIds
+    Private Function GetForegroundProcessId() As Integer
+        Dim foregroundWindow = GetForegroundWindow()
+        If foregroundWindow = IntPtr.Zero Then
+            Return -1
         End If
 
-        Console.WriteLine("当前会话中工作集较大的进程：")
-        For i = 0 To candidates.Count - 1
-            Dim candidate = candidates(i)
-            Console.WriteLine($"{i + 1,2}. PID {candidate.Id}  {candidate.Name}  {FormatBytes(candidate.WorkingSet)}")
-        Next
-
-        Console.WriteLine("输入序号（逗号分隔），输入 A 选择列表全部，直接回车取消：")
-        Dim input = Console.ReadLine()
-        If String.IsNullOrWhiteSpace(input) Then
-            Return selectedIds
-        End If
-
-        If String.Equals(input.Trim(), "A", StringComparison.OrdinalIgnoreCase) Then
-            For Each candidate In candidates
-                selectedIds.Add(candidate.Id)
-            Next
-            Return selectedIds
-        End If
-
-        For Each value In input.Split(","c)
-            Dim index As Integer
-            If Integer.TryParse(value.Trim(), index) AndAlso index >= 1 AndAlso index <= candidates.Count Then
-                Dim processId = candidates(index - 1).Id
-                If Not selectedIds.Contains(processId) Then
-                    selectedIds.Add(processId)
-                End If
-            End If
-        Next
-
-        Return selectedIds
+        Dim processId As UInteger
+        GetWindowThreadProcessId(foregroundWindow, processId)
+        Return CInt(processId)
     End Function
 
-    Private Function OptimizeMemory(selectedIds As List(Of Integer)) As (Attempted As Integer, Succeeded As Integer, Failed As Integer)
+    Private Function OptimizeMemory(candidates As List(Of ProcessCandidate)) As (Attempted As Integer, Succeeded As Integer, Failed As Integer, Skipped As Integer)
         Dim attempted = 0
         Dim succeeded = 0
         Dim failed = 0
+        Dim skipped = 0
+        Dim currentId As Integer
+        Dim currentSessionId As Integer
 
-        For Each processId In selectedIds
-            attempted += 1
+        Using current = Process.GetCurrentProcess()
+            currentId = current.Id
+            currentSessionId = current.SessionId
+        End Using
+
+        For Each candidate In candidates
             Try
-                Using proc = Process.GetProcessById(processId)
+            Using proc = Process.GetProcessById(candidate.Id)
+                    If proc.Id = currentId OrElse proc.SessionId <> currentSessionId OrElse proc.Id = GetForegroundProcessId() OrElse Not String.Equals(proc.ProcessName, candidate.Name, StringComparison.OrdinalIgnoreCase) Then
+                        skipped += 1
+                        Continue For
+                    End If
+
+                    attempted += 1
                     If SetProcessWorkingSetSize(proc.Handle, New IntPtr(-1), New IntPtr(-1)) Then
                         succeeded += 1
                     Else
@@ -181,11 +216,12 @@ Module Program
                     End If
                 End Using
             Catch
+                attempted += 1
                 failed += 1
             End Try
         Next
 
-        Return (attempted, succeeded, failed)
+        Return (attempted, succeeded, failed, skipped)
     End Function
 
     Private Function GetMemoryInfo() As (Total As Long, Available As Long)
