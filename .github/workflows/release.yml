@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag to publish
+        required: true
+        default: v1.1
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && contains(github.event.head_commit.message, '[release]')) || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1') }}
+
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Build release executables
+        shell: pwsh
+        run: .\publish.ps1 -OutputRoot ".\publish\release"
+
+      - name: Prepare architecture-specific assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force .\release-assets | Out-Null
+          foreach ($rid in @("win-x64", "win-x86", "win-arm64")) {
+              Copy-Item ".\publish\release\$rid\RAM_Optimizer.exe" ".\release-assets\RAM_Optimizer-$env:RELEASE_TAG-$rid.exe"
+          }
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: RAM_Optimizer ${{ env.RELEASE_TAG }}
+          body: |
+            自动筛选低活动后台进程并尝试回收工作集，同时跳过前台和 CPU 活跃进程。
+
+            附件分别适用于 Windows x64、x86 和 ARM64。
+          files: release-assets/*.exe
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
