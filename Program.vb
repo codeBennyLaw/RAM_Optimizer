@@ -13,10 +13,6 @@ Module Program
     Private Function GlobalMemoryStatusEx(<[In](), Out()> ByRef lpBuffer As MEMORYSTATUSEX) As Boolean
     End Function
 
-    <DllImport("kernel32.dll")>
-    Private Function GetCurrentProcess() As IntPtr
-    End Function
-
     <StructLayout(LayoutKind.Sequential)>
     Private Structure MEMORYSTATUSEX
         Public dwLength As UInteger
@@ -28,6 +24,12 @@ Module Program
         Public ullTotalVirtual As ULong
         Public ullAvailVirtual As ULong
         Public ullAvailExtendedVirtual As ULong
+    End Structure
+
+    Private Structure ProcessCandidate
+        Public Id As Integer
+        Public Name As String
+        Public WorkingSet As Long
     End Structure
 
     Sub Main()
@@ -48,15 +50,23 @@ Module Program
             Console.WriteLine($"  可用物理内存：{FormatBytes(before.Available)}")
             Console.WriteLine()
 
-            Console.WriteLine("正在尝试回收进程工作集...")
-            Console.WriteLine()
-            Dim cleanup = OptimizeMemory()
+            Dim candidates = GetCandidates()
+            Dim selectedIds = SelectCandidates(candidates)
+            Dim cleanup As (Attempted As Integer, Succeeded As Integer, Failed As Integer) = (0, 0, 0)
+
+            If selectedIds.Count > 0 Then
+                Console.WriteLine()
+                Console.WriteLine("正在尝试回收所选进程的工作集...")
+                cleanup = OptimizeMemory(selectedIds)
+            Else
+                Console.WriteLine("未选择进程，已取消清理。")
+            End If
 
             System.Threading.Thread.Sleep(1000)
             Dim after = GetMemoryInfo()
             Dim freed = after.Available - before.Available
 
-            Console.WriteLine("优化后内存状态：")
+            Console.WriteLine("操作后内存状态：")
             Console.WriteLine($"  总物理内存：{FormatBytes(after.Total)}")
             Console.WriteLine($"  可用物理内存：{FormatBytes(after.Available)}")
             Console.WriteLine()
@@ -82,34 +92,96 @@ Module Program
         End Using
     End Function
 
-    Private Function OptimizeMemory() As (Attempted As Integer, Succeeded As Integer, Failed As Integer)
-        Dim attempted = 0
-        Dim succeeded = 0
-        Dim failed = 0
-        Dim hProcess = GetCurrentProcess()
-        attempted += 1
-        If SetProcessWorkingSetSize(hProcess, New IntPtr(-1), New IntPtr(-1)) Then
-            succeeded += 1
-        Else
-            failed += 1
-        End If
+    Private Function GetCandidates() As List(Of ProcessCandidate)
+        Dim candidates As New List(Of ProcessCandidate)()
+        Dim currentId = Process.GetCurrentProcess().Id
+        Dim currentSessionId = Process.GetCurrentProcess().SessionId
 
         For Each proc In Process.GetProcesses()
             Try
-                If proc.Id = 0 OrElse proc.Id = 4 OrElse proc.Id = Process.GetCurrentProcess().Id Then
+                If proc.Id = 0 OrElse proc.Id = 4 OrElse proc.Id = currentId OrElse proc.SessionId <> currentSessionId Then
                     Continue For
                 End If
 
-                attempted += 1
-                If SetProcessWorkingSetSize(proc.Handle, New IntPtr(-1), New IntPtr(-1)) Then
-                    succeeded += 1
-                Else
-                    failed += 1
+                Dim workingSet = proc.WorkingSet64
+                If workingSet > 0 Then
+                    candidates.Add(New ProcessCandidate With {
+                        .Id = proc.Id,
+                        .Name = proc.ProcessName,
+                        .WorkingSet = workingSet
+                    })
                 End If
             Catch
-                failed += 1
+                Continue For
             Finally
                 proc.Dispose()
+            End Try
+        Next
+
+        candidates.Sort(Function(left, right) right.WorkingSet.CompareTo(left.WorkingSet))
+        If candidates.Count > 20 Then
+            candidates.RemoveRange(20, candidates.Count - 20)
+        End If
+
+        Return candidates
+    End Function
+
+    Private Function SelectCandidates(candidates As List(Of ProcessCandidate)) As List(Of Integer)
+        Dim selectedIds As New List(Of Integer)()
+        If candidates.Count = 0 Then
+            Console.WriteLine("当前会话没有可列出的进程。")
+            Return selectedIds
+        End If
+
+        Console.WriteLine("当前会话中工作集较大的进程：")
+        For i = 0 To candidates.Count - 1
+            Dim candidate = candidates(i)
+            Console.WriteLine($"{i + 1,2}. PID {candidate.Id}  {candidate.Name}  {FormatBytes(candidate.WorkingSet)}")
+        Next
+
+        Console.WriteLine("输入序号（逗号分隔），输入 A 选择列表全部，直接回车取消：")
+        Dim input = Console.ReadLine()
+        If String.IsNullOrWhiteSpace(input) Then
+            Return selectedIds
+        End If
+
+        If String.Equals(input.Trim(), "A", StringComparison.OrdinalIgnoreCase) Then
+            For Each candidate In candidates
+                selectedIds.Add(candidate.Id)
+            Next
+            Return selectedIds
+        End If
+
+        For Each value In input.Split(","c)
+            Dim index As Integer
+            If Integer.TryParse(value.Trim(), index) AndAlso index >= 1 AndAlso index <= candidates.Count Then
+                Dim processId = candidates(index - 1).Id
+                If Not selectedIds.Contains(processId) Then
+                    selectedIds.Add(processId)
+                End If
+            End If
+        Next
+
+        Return selectedIds
+    End Function
+
+    Private Function OptimizeMemory(selectedIds As List(Of Integer)) As (Attempted As Integer, Succeeded As Integer, Failed As Integer)
+        Dim attempted = 0
+        Dim succeeded = 0
+        Dim failed = 0
+
+        For Each processId In selectedIds
+            attempted += 1
+            Try
+                Using proc = Process.GetProcessById(processId)
+                    If SetProcessWorkingSetSize(proc.Handle, New IntPtr(-1), New IntPtr(-1)) Then
+                        succeeded += 1
+                    Else
+                        failed += 1
+                    End If
+                End Using
+            Catch
+                failed += 1
             End Try
         Next
 
