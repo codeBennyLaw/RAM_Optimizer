@@ -4,6 +4,10 @@
     <TargetFramework>net8.0-windows</TargetFramework>
     <RootNamespace>RAM_Optimizer</RootNamespace>
     <AssemblyName>RAM_Optimizer</AssemblyName>
+    <Version>1.1.0</Version>
+    <AssemblyVersion>1.1.0.0</AssemblyVersion>
+    <FileVersion>1.1.0.0</FileVersion>
+    <InformationalVersion>1.1.0</InformationalVersion>
     <LangVersion>latest</LangVersion>
     <OptionStrict>On</OptionStrict>
     <OptionInfer>On</OptionInfer>
